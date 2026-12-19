@@ -6,10 +6,10 @@ Reproducible survival analysis of a breast cancer cohort (`N = 1,207`, 11 clinic
 
 | No. | Name | Matric Number |
 |---:|---|---|
-| 1 | Dr. Aidil Hasibuan bin Abd Rahman | 24203204 |
-| 2 | Dr. Amalina binti Anuar (`@AmalinaAnuar`) | 24203205 |
-| 3 | Dr. Yazreen Najihah binti Mohd Nor | 24203206 |
-| 4 | Dr. Madiihah binti Mohamad Nasriff | 24203199 |
+| 1 | Dr. Aidil Hasibuan bin Abd Rahman |
+| 2 | Dr. Amalina binti Anuar (`@AmalinaAnuar`) |
+| 3 | Dr. Yazreen Najihah binti Mohd Nor |
+| 4 | Dr. Madiihah binti Mohamad Nasriff |
 
 ## Data Governance & Dataset Description
 
