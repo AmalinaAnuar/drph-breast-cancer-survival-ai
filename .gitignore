@@ -1,0 +1,29 @@
+# Private / raw real dataset (NEVER commit to public repository)
+Breast cancer survival_AAA.sav
+*.sav
+*.zsav
+
+# R / RStudio / Quarto temporary & cache files
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+*_cache/
+*_files/
+.quarto/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*~
+
+# Secrets / credentials
+.env
+.env.*
+*.pem
+*.key
+*_token*
+*secret*

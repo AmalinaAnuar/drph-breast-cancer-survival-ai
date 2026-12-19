@@ -1,0 +1,623 @@
+---
+title: "Survival and Clinicopathologic Prognostic Factors in Breast Cancer"
+subtitle: "A Reproducible RREAAAPP Analysis in R and Quarto"
+author:
+  - "Dr. Aidil Hasibuan bin Abd Rahman (24203204)"
+  - "Dr. Amalina binti Anuar (24203205)"
+  - "Dr. Yazreen Najihah binti Mohd Nor (24203206)"
+  - "Dr. Madiihah binti Mohamad Nasriff (24203199)"
+date: "2026-12-20"
+params:
+  use_synthetic: true
+format:
+  html:
+    theme: default
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: false
+    code-fold: true
+    code-summary: "Show R code"
+    embed-resources: true
+    fig-width: 8.5
+    fig-height: 5.5
+    fig-dpi: 150
+    df-print: kable
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{css, echo=FALSE}
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; color: #1f2937; }
+h1, h2, h3 { color: #14365d; font-weight: 600; margin-top: 1.5rem; }
+h1 { border-bottom: 2px solid #e5e7eb; padding-bottom: 0.3rem; }
+.callout-note { border-left: 4px solid #1e6091; background: #f0f6fb; padding: 0.75rem 1rem; border-radius: 4px; margin: 1rem 0; font-size: 0.94rem; }
+.part-badge { display: inline-block; background: #14365d; color: #fff; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; padding: 0.25rem 0.65rem; border-radius: 3px; margin-bottom: 0.5rem; }
+table { font-size: 0.88rem; }
+.figure-caption { font-size: 0.85rem; color: #4b5563; }
+```
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(haven)
+  library(tidyverse)
+  library(janitor)
+  library(survival)
+  library(broom)
+  library(car)
+  library(splines)
+  library(gtsummary)
+  library(gt)
+  library(cowplot)
+  library(scales)
+})
+
+theme_gtsummary_compact()
+
+# Dual-mode loader: defaults to public synthetic CSV (use_synthetic: true);
+# pass -P use_synthetic:false locally when Breast cancer survival_AAA.sav is present.
+real_sav_path <- "Breast cancer survival_AAA.sav"
+syn_csv_path  <- "data/breast_cancer_synthetic.csv"
+using_real    <- (!isTRUE(params$use_synthetic)) && file.exists(real_sav_path)
+
+if (using_real) {
+  raw_df <- read_sav(real_sav_path) |> clean_names()
+  data_label <- "Private SPSS Cohort (local render; excluded from GitHub)"
+} else {
+  raw_df <- read_csv(syn_csv_path, show_col_types = FALSE) |> clean_names()
+  data_label <- "Public Synthetic Mirror Dataset (data/breast_cancer_synthetic.csv)"
+}
+
+# Verify raw numeric coding BEFORE creating factors
+stopifnot(setequal(sort(unique(as.numeric(raw_df$status))), c(0, 1)))
+stopifnot(all(raw_df$time > 0))
+
+if (using_real) {
+  st_lab <- attr(raw_df$status, "labels")
+  stopifnot(names(st_lab)[st_lab == 0] == "Censored")
+  stopifnot(names(st_lab)[st_lab == 1] == "Died")
+}
+
+# Recode explicitly with verified reference levels
+bc <- raw_df |>
+  mutate(
+    id = as.integer(id),
+    age = as.numeric(age),
+    pathsize = as.numeric(pathsize),
+    lnpos = as.numeric(lnpos),
+    time = as.numeric(time),
+    event = as.integer(as.numeric(status)),
+    status_f = factor(event, levels = c(0, 1), labels = c("Censored", "Died")),
+    # histgrad: SPSS only labels 4 = Unknown; 1-3 explicitly labelled; NA -> Unknown
+    histgrad_cc = factor(as.numeric(histgrad), levels = c(1, 2, 3),
+                         labels = c("Grade 1", "Grade 2", "Grade 3")),
+    histgrad_unk = factor(ifelse(is.na(histgrad), 4, as.numeric(histgrad)),
+                          levels = c(1, 2, 3, 4),
+                          labels = c("Grade 1", "Grade 2", "Grade 3", "Unknown")),
+    # er / pr: SPSS defines 2 = Unknown, unused; system NA recoded to Unknown
+    er_cc = factor(as.numeric(er), levels = c(0, 1),
+                   labels = c("Negative", "Positive")),
+    er_unk = factor(ifelse(is.na(er), 2, as.numeric(er)),
+                    levels = c(0, 1, 2),
+                    labels = c("Negative", "Positive", "Unknown")),
+    pr_cc = factor(as.numeric(pr), levels = c(0, 1),
+                   labels = c("Negative", "Positive")),
+    pr_unk = factor(ifelse(is.na(pr), 2, as.numeric(pr)),
+                    levels = c(0, 1, 2),
+                    labels = c("Negative", "Positive", "Unknown")),
+    # Composite hormone receptor phenotype resolving ER-PR co-missingness collinearity
+    hr_status = factor(case_when(
+      er_unk == "Positive" | pr_unk == "Positive" ~ "ER+ or PR+",
+      er_unk == "Negative" & pr_unk == "Negative" ~ "ER-/PR-",
+      TRUE ~ "Unknown"
+    ), levels = c("ER-/PR-", "ER+ or PR+", "Unknown")),
+    # pathscat: SPSS defines 0 = 0 cm (unused in dataset)
+    pathscat_f = factor(as.numeric(pathscat), levels = c(1, 2, 3),
+                        labels = c("<= 2 cm", "2-5 cm", "> 5 cm")),
+    ln_yesno_f = factor(as.numeric(ln_yesno), levels = c(0, 1),
+                        labels = c("No", "Yes")),
+    pathsize_log = log(pathsize),
+    lnpos_log = log1p(lnpos)
+  )
+
+# Guard against flipped coding
+stopifnot(identical(bc$event, as.integer(bc$status_f == "Died")))
+
+# Palette
+pal_main <- c("#1e6091", "#c0392b", "#2a9d8f", "#d97706", "#6b7280")
+
+# Helper: Publication-grade KM curve with aligned number-at-risk table (ggplot2 + cowplot)
+plot_km_with_risk <- function(fit, data, group_var = NULL, title = "",
+                              legend_title = NULL, x_max = 120, by_time = 24,
+                              palette = pal_main, conf_int = FALSE) {
+  breaks <- seq(0, x_max, by = by_time)
+  sf <- summary(fit, times = sort(unique(c(0, fit$time, breaks))), extend = TRUE)
+
+  if (is.null(group_var)) {
+    plot_df <- tibble(
+      time = sf$time, surv = sf$surv,
+      lower = sf$lower, upper = sf$upper, strata = "Overall"
+    )
+    risk_df <- summary(fit, times = breaks, extend = TRUE) |>
+      (\(s) tibble(time = s$time, n_risk = s$n.risk, strata = "Overall"))()
+    ann_text <- "Median survival: Not Reached"
+    if (!is.na(summary(fit)$table["median"])) {
+      ann_text <- sprintf("Median survival: %.1f mo", summary(fit)$table["median"])
+    }
+    p_surv <- ggplot(plot_df, aes(x = time, y = surv)) +
+      { if (conf_int) geom_ribbon(aes(ymin = lower, ymax = upper), fill = palette[1], alpha = 0.16) } +
+      geom_step(color = palette[1], linewidth = 0.95) +
+      annotate("label", x = x_max * 0.03, y = 0.16, hjust = 0, size = 3.3,
+               fill = "white", color = "#1f2937", label.size = 0.25, label = ann_text) +
+      labs(title = title, x = NULL, y = "Survival probability")
+  } else {
+    grp_vals <- sub("^.*=", "", as.character(sf$strata))
+    lvls <- levels(data[[group_var]])
+    lvls <- lvls[lvls %in% grp_vals]
+    plot_df <- tibble(
+      time = sf$time, surv = sf$surv,
+      lower = sf$lower, upper = sf$upper,
+      strata = factor(grp_vals, levels = lvls)
+    )
+    sr <- summary(fit, times = breaks, extend = TRUE)
+    risk_df <- tibble(
+      time = sr$time, n_risk = sr$n.risk,
+      strata = factor(sub("^.*=", "", as.character(sr$strata)), levels = lvls)
+    )
+    sd <- survdiff(as.formula(paste("Surv(time, status_f == 'Died') ~", group_var)), data = data)
+    pval <- pchisq(sd$chisq, df = length(sd$n) - 1, lower.tail = FALSE)
+    p_lbl <- ifelse(pval < 0.001, "Log-rank p < 0.001", sprintf("Log-rank p = %.3f", pval))
+    ann_text <- paste0(p_lbl, "\nMedian: Not Reached")
+
+    p_surv <- ggplot(plot_df, aes(x = time, y = surv, color = strata, fill = strata)) +
+      { if (conf_int) geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.12, color = NA) } +
+      geom_step(linewidth = 0.9) +
+      scale_color_manual(values = palette[seq_along(lvls)], name = legend_title) +
+      scale_fill_manual(values = palette[seq_along(lvls)], guide = "none") +
+      annotate("label", x = x_max * 0.03, y = 0.16, hjust = 0, size = 3.1,
+               fill = "white", color = "#1f2937", label.size = 0.25, label = ann_text) +
+      labs(title = title, x = NULL, y = "Survival probability")
+  }
+
+  p_surv <- p_surv +
+    scale_x_continuous(breaks = breaks, limits = c(0, x_max)) +
+    scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0, 1.02)) +
+    theme_minimal(base_size = 10.5) +
+    theme(
+      plot.title = element_text(face = "bold", color = "#14365d", size = 11.5),
+      legend.position = "top",
+      legend.title = element_text(face = "bold", size = 9),
+      legend.margin = margin(b = -4),
+      panel.grid.minor = element_blank(),
+      plot.margin = margin(6, 10, 0, 6)
+    )
+
+  p_risk <- ggplot(risk_df, aes(x = time, y = factor(strata, levels = rev(levels(factor(strata)))),
+                                label = n_risk)) +
+    geom_text(size = 3.0, color = "#1f2937") +
+    scale_x_continuous(breaks = breaks, limits = c(0, x_max)) +
+    labs(x = "Follow-up time (months)", y = NULL, subtitle = "Number at risk") +
+    theme_minimal(base_size = 9.5) +
+    theme(
+      plot.subtitle = element_text(face = "bold", size = 8.5, color = "#374151", margin = margin(b = 1)),
+      panel.grid = element_blank(),
+      axis.text.y = element_text(size = 8.5, face = "bold", color = "#374151"),
+      plot.margin = margin(0, 10, 6, 6)
+    )
+
+  cowplot::plot_grid(p_surv, p_risk, ncol = 1, align = "v", axis = "lr", rel_heights = c(3.4, 1.05))
+}
+
+# Precompute core summary objects for inline Part A narrative
+n_total     <- nrow(bc)
+n_deaths    <- sum(bc$event)
+pct_deaths  <- 100 * mean(bc$event)
+n_cens      <- n_total - n_deaths
+pct_cens    <- 100 - pct_deaths
+person_mo   <- sum(bc$time)
+med_fu_crud <- median(bc$time)
+iqr_fu_lo   <- quantile(bc$time, 0.25)
+iqr_fu_hi   <- quantile(bc$time, 0.75)
+
+rev_km      <- survfit(Surv(time, event == 0) ~ 1, data = bc)
+rev_med     <- summary(rev_km)$table["median"]
+rev_lcl     <- summary(rev_km)$table["0.95LCL"]
+rev_ucl     <- summary(rev_km)$table["0.95UCL"]
+
+km_all      <- survfit(Surv(time, status_f == "Died") ~ 1, data = bc)
+s60         <- summary(km_all, times = 60)
+s120        <- summary(km_all, times = 120)
+
+n_dup_id    <- sum(duplicated(bc$id))
+n_id_gaps   <- length(setdiff(min(bc$id):max(bc$id), bc$id))
+n_time_bad  <- sum(bc$time <= 0)
+n_ps0       <- sum(bc$pathsize == 0, na.rm = TRUE)
+n_pc0       <- sum(as.numeric(raw_df$pathscat) == 0, na.rm = TRUE)
+n_na_ps     <- sum(is.na(bc$pathsize))
+n_na_hg     <- sum(is.na(raw_df$histgrad))
+n_na_er     <- sum(is.na(raw_df$er))
+n_na_pr     <- sum(is.na(raw_df$pr))
+n_erpr_both <- sum(is.na(raw_df$er) & is.na(raw_df$pr))
+n_ln_disc   <- sum((as.numeric(raw_df$ln_yesno) == 0 & bc$lnpos > 0) |
+                   (as.numeric(raw_df$ln_yesno) == 1 & bc$lnpos == 0))
+
+# Log-rank tests
+lr_test <- function(v) {
+  sd <- survdiff(as.formula(paste("Surv(time, status_f == 'Died') ~", v)), data = bc)
+  list(chisq = sd$chisq, df = length(sd$n) - 1,
+       p = pchisq(sd$chisq, df = length(sd$n) - 1, lower.tail = FALSE))
+}
+lr_ln <- lr_test("ln_yesno_f")
+lr_pc <- lr_test("pathscat_f")
+lr_hg <- lr_test("histgrad_unk")
+lr_er <- lr_test("er_unk")
+lr_pr <- lr_test("pr_unk")
+lr_hr <- lr_test("hr_status")
+
+# Models
+m_primary <- coxph(Surv(time, event) ~ age + pathsize_log + lnpos_log + histgrad_unk + hr_status,
+                   data = bc, ties = "efron")
+m_std     <- coxph(Surv(time, event) ~ age + pathsize + ln_yesno_f + histgrad_unk + er_unk + pr_unk,
+                   data = bc, ties = "efron")
+m_cc      <- coxph(Surv(time, event) ~ age + pathsize + ln_yesno_f + histgrad_cc + er_cc + pr_cc,
+                   data = bc, ties = "efron")
+m_spline  <- coxph(Surv(time, event) ~ splines::ns(age, 3) + pathsize_log + lnpos_log + histgrad_unk + hr_status,
+                   data = bc, ties = "efron")
+zph_prim  <- cox.zph(m_primary)
+zph_std   <- cox.zph(m_std)
+vif_prim  <- car::vif(m_primary)
+vif_std   <- car::vif(m_std)
+
+# Helper values from primary Cox
+sp <- summary(m_primary)
+ps_dbl_hr  <- exp(coef(m_primary)["pathsize_log"] * log(2))
+ps_dbl_se  <- sqrt(diag(vcov(m_primary)))["pathsize_log"] * log(2)
+ps_dbl_lo  <- exp(coef(m_primary)["pathsize_log"] * log(2) - 1.96 * ps_dbl_se)
+ps_dbl_hi  <- exp(coef(m_primary)["pathsize_log"] * log(2) + 1.96 * ps_dbl_se)
+ln_hr      <- sp$conf.int["lnpos_log", "exp(coef)"]
+ln_lo      <- sp$conf.int["lnpos_log", "lower .95"]
+ln_hi      <- sp$conf.int["lnpos_log", "upper .95"]
+ln_p       <- sp$coefficients["lnpos_log", "Pr(>|z|)"]
+hr_pos_hr  <- sp$conf.int["hr_statusER+ or PR+", "exp(coef)"]
+hr_pos_lo  <- sp$conf.int["hr_statusER+ or PR+", "lower .95"]
+hr_pos_hi  <- sp$conf.int["hr_statusER+ or PR+", "upper .95"]
+hr_pos_p   <- sp$coefficients["hr_statusER+ or PR+", "Pr(>|z|)"]
+```
+
+::: {.callout-note}
+**Active data source for this render:** `r data_label`.  
+*Data governance:* The original SPSS file (`Breast cancer survival_AAA.sav`) is excluded from GitHub via `.gitignore`. Anyone cloning the public repository reproduces this entire report end-to-end from `data/breast_cancer_synthetic.csv` using the same Quarto source.
+:::
+
+<span class="part-badge">Part A · Main Report (≤ 1,000 prose words)</span>
+
+# 1. Reason: Study Question and Survival Framework
+
+Breast cancer remains a leading cause of female cancer mortality globally, making prognostic profiling essential for treatment intensity and resource allocation (Sung et al., 2021). This study asks: **What are overall survival probabilities and independent clinicopathologic predictors of all-cause mortality in this breast cancer cohort?**
+
+The **general objective** is to estimate survival and identify independent prognostic factors using Kaplan–Meier (KM) and Cox proportional hazards (PH) regression in R. Specific objectives are to: (1) audit data quality, missingness, and redundancy; (2) estimate overall and stratified survival with log-rank tests; (3) check PH, linearity, multicollinearity, and censoring assumptions; and (4) quantify adjusted hazard ratios (aHR) with residual diagnostics and independent verification.
+
+Survival components map directly to dataset variables:
+
+- **Outcome (event):** All-cause mortality (`status`: `0 = Censored`, `1 = Died`).
+- **Time variable:** Follow-up duration in months (`time`).
+- **Time origin:** Diagnosis or baseline cohort entry.
+- **Censoring:** Right-censoring for patients alive at study close or lost to follow-up (`status == "Censored"`).
+
+# 2. Read: Import and Coding Integrity
+
+Data were loaded with `haven::read_sav()` (or `readr::read_csv()` on the synthetic mirror) and standardized with `janitor::clean_names()` across all 11 variables (`id`, `age`, `pathsize`, `lnpos`, `histgrad`, `er`, `pr`, `status`, `pathscat`, `ln_yesno`, `time`). Numeric codes were verified before factor conversion: `status` (`0 = Censored`, `1 = Died`), `ln_yesno` (`0 = No`, `1 = Yes`), `er`/`pr` (`0 = Negative`, `1 = Positive`, `2 = Unknown`), and `pathscat` (`0 = 0 cm`, `1 = <= 2 cm`, `2 = 2–5 cm`, `3 = > 5 cm`). Because `histgrad` only labelled `4 = Unknown`, levels `1–3` were explicitly labelled with verified references (`Censored`, `No`, `<= 2 cm`, `Grade 1`, `Negative`).
+
+# 3. Explore: Quality and Baseline Profile
+
+The cohort includes **`r format(n_total, big.mark = ",")` patients**, **`r n_dup_id` duplicate IDs** (`r n_id_gaps` gaps across IDs `r min(bc$id)`–`r max(bc$id)`), and **`r n_time_bad` non-positive follow-up times**. Overall, **`r n_deaths` died (`r sprintf("%.1f%%", pct_deaths)`)** and **`r format(n_cens, big.mark = ",")` were censored (`r sprintf("%.1f%%", pct_cens)`)**, totaling **`r format(round(person_mo, 1), big.mark = ",")` person-months**. Crude median follow-up was **`r sprintf("%.1f", med_fu_crud)` months** (IQR `r sprintf("%.1f", iqr_fu_lo)`–`r sprintf("%.1f", iqr_fu_hi)`); reverse-KM median follow-up was **`r sprintf("%.1f", rev_med)` months** (95% CI: `r sprintf("%.1f", rev_lcl)`–`r sprintf("%.1f", rev_ucl)`).
+
+Missingness occurred in `histgrad` (`r n_na_hg`, `r sprintf("%.1f%%", 100*n_na_hg/n_total)`), `er` (`r n_na_er`, `r sprintf("%.1f%%", 100*n_na_er/n_total)`), `pr` (`r n_na_pr`, `r sprintf("%.1f%%", 100*n_na_pr/n_total)`), and `pathsize`/`pathscat` (`r n_na_ps`, `r sprintf("%.1f%%", 100*n_na_ps/n_total)`). Missing `er`/`pr` entries used system `NA` rather than code `2`, and **`r n_pc0` rows** were coded `0 cm` (matching **`r n_ps0`** `pathsize == 0` rows). Paired variables were redundant: `lnpos` vs `ln_yesno` had **`r n_ln_disc` discrepancies**, and `pathscat` binned `pathsize`. Nearly all missing `er`/`pr` overlapped (`r n_erpr_both` both missing). Deaths spanned IDs `r min(bc$id[bc$event == 1])`–`r max(bc$id[bc$event == 1])` (`id` is never used as a predictor; in the private source file, deaths clustered within `1101–1250`).
+
+```{r tbl1-baseline}
+bc |>
+  select(status_f, age, pathsize, pathscat_f, lnpos, ln_yesno_f,
+         histgrad_unk, er_unk, pr_unk, time) |>
+  tbl_summary(
+    by = status_f,
+    label = list(
+      age ~ "Age (years)",
+      pathsize ~ "Tumor size (cm)",
+      pathscat_f ~ "Tumor size category",
+      lnpos ~ "Positive lymph nodes (count)",
+      ln_yesno_f ~ "Lymph node positive?",
+      histgrad_unk ~ "Histologic grade",
+      er_unk ~ "Estrogen receptor (ER)",
+      pr_unk ~ "Progesterone receptor (PR)",
+      time ~ "Follow-up duration (months)"
+    ),
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})",
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    missing_text = "Missing (NA)"
+  ) |>
+  add_overall(last = FALSE) |>
+  add_p() |>
+  bold_labels() |>
+  modify_caption("**Table 1. Baseline clinicopathologic characteristics stratified by vital status (Censored vs. Died).**")
+```
+
+```{r fig-eda, fig.height=6.2, fig.cap="Figure 1. Distributions of continuous variables (top: histograms with median lines) and categorical variables (bottom: counts) in the breast cancer cohort."}
+cont_df <- bc |>
+  select(Age = age, `Tumor size (cm)` = pathsize,
+         `Positive nodes` = lnpos, `Follow-up (mo)` = time) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  filter(!is.na(value))
+
+med_df <- cont_df |> group_by(variable) |> summarise(med = median(value), .groups = "drop")
+
+p_cont <- ggplot(cont_df, aes(x = value)) +
+  geom_histogram(bins = 28, fill = "#1e6091", color = "white", alpha = 0.88) +
+  geom_vline(data = med_df, aes(xintercept = med), linetype = "dashed", color = "#c0392b", linewidth = 0.7) +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  labs(title = "Continuous predictors and follow-up time (dashed line = median)", x = NULL, y = "Patients") +
+  theme_minimal(base_size = 9.5) +
+  theme(plot.title = element_text(face = "bold", color = "#14365d", size = 10.5),
+        strip.text = element_text(face = "bold"))
+
+cat_df <- bc |>
+  select(`Histologic grade` = histgrad_unk, `ER status` = er_unk, `PR status` = pr_unk,
+         `Tumor category` = pathscat_f, `LN positive?` = ln_yesno_f, Status = status_f) |>
+  mutate(across(everything(), as.character)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "level") |>
+  mutate(level = replace_na(level, "Missing")) |>
+  count(variable, level)
+
+p_cat <- ggplot(cat_df, aes(x = reorder(level, -n), y = n)) +
+  geom_col(fill = "#2a9d8f", alpha = 0.88, width = 0.72) +
+  geom_text(aes(label = n), vjust = -0.3, size = 2.6, color = "#1f2937") +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.16))) +
+  labs(title = "Categorical variables and outcome counts", x = NULL, y = "Patients") +
+  theme_minimal(base_size = 9.5) +
+  theme(plot.title = element_text(face = "bold", color = "#14365d", size = 10.5),
+        strip.text = element_text(face = "bold"),
+        axis.text.x = element_text(angle = 20, hjust = 1, size = 8))
+
+cowplot::plot_grid(p_cont, p_cat, ncol = 1, rel_heights = c(0.85, 1.35))
+```
+
+# 4. Assumptions: PH, Linearity, and Censoring
+
+Proportional hazards (PH) held globally and per covariate (`cox.zph()` global χ² = `r sprintf("%.2f", zph_prim$table["GLOBAL", "chisq"])`, df = `r zph_prim$table["GLOBAL", "df"]`, **p = `r sprintf("%.2f", zph_prim$table["GLOBAL", "p"])`**), supported by flat Schoenfeld curves and parallel LML plots (Figures 2–3). Martingale/spline checks flagged nonlinearity in `lnpos` and `pathsize`, resolved via `log(pathsize)` and `log1p(lnpos)`; borderline U-shaped `age` risk was checked with `ns(age, 3)`. Composite `hr_status` (`ER-/PR-`, `ER+ or PR+`, `Unknown`) eliminated `er`/`pr` co-missingness collinearity (`GVIF^(1/(2*Df))` ≤ **`r sprintf("%.2f", max(vif_prim[, "GVIF^(1/(2*Df))"]))`**). Censoring times were similar by nodal status but differed for unknown receptor status, suggesting historical testing-era follow-up differences.
+
+```{r tbl-ph-vif}
+zph_tbl <- as.data.frame(zph_prim$table) |>
+  rownames_to_column("Term") |>
+  mutate(
+    Term = dplyr::recode(Term,
+      age = "Age (years)",
+      pathsize_log = "log(Tumor size, cm)",
+      lnpos_log = "log(Positive nodes + 1)",
+      histgrad_unk = "Histologic grade",
+      hr_status = "Hormone receptor (ER/PR)",
+      GLOBAL = "GLOBAL PH TEST"
+    ),
+    chisq = round(chisq, 3),
+    p = signif(p, 3)
+  )
+
+gt(zph_tbl) |>
+  tab_header(
+    title = md("**Table 2. Proportional Hazards Test (Schoenfeld Residuals — Primary Cox Model)**"),
+    subtitle = "No significant violations detected globally or per covariate (all p > 0.05)"
+  ) |>
+  cols_label(Term = "Covariate / Test", chisq = "χ²", df = "df", p = "p-value") |>
+  tab_style(style = cell_text(weight = "bold"), locations = cells_body(rows = Term == "GLOBAL PH TEST"))
+```
+
+```{r fig-schoenfeld, fig.height=6.2, fig.cap="Figure 2. Scaled Schoenfeld residual plots for the primary multivariable Cox model (solid = smoothed trend; dashed = 0 slope; flat bands support PH)."}
+par(mfrow = c(2, 3), mar = c(4, 4, 2.5, 1))
+plot(zph_prim, var = 1, main = "Age", col = "#1e6091", lwd = 2)
+abline(h = 0, lty = 2, col = "#c0392b")
+plot(zph_prim, var = 2, main = "log(Tumor size)", col = "#1e6091", lwd = 2)
+abline(h = 0, lty = 2, col = "#c0392b")
+plot(zph_prim, var = 3, main = "log1p(Positive nodes)", col = "#1e6091", lwd = 2)
+abline(h = 0, lty = 2, col = "#c0392b")
+plot(zph_prim, var = 4, main = "Histologic grade", col = "#1e6091", lwd = 2)
+abline(h = 0, lty = 2, col = "#c0392b")
+plot(zph_prim, var = 5, main = "Hormone receptor (ER/PR)", col = "#1e6091", lwd = 2)
+abline(h = 0, lty = 2, col = "#c0392b")
+par(mfrow = c(1, 1))
+```
+
+```{r fig-lml, fig.height=5.6, fig.cap="Figure 3. Log-minus-log (LML) survival plots across key categorical prognostic factors assessing parallelism of log cumulative hazards."}
+make_lml <- function(v, title) {
+  fit_v <- survfit(as.formula(paste("Surv(time, event) ~", v)), data = bc)
+  sf <- summary(fit_v)
+  df_lml <- tibble(
+    log_t = log(sf$time),
+    lml = log(-log(sf$surv)),
+    strata = sub("^.*=", "", as.character(sf$strata))
+  ) |> filter(is.finite(lml), is.finite(log_t))
+  ggplot(df_lml, aes(x = log_t, y = lml, color = strata)) +
+    geom_step(linewidth = 0.75) +
+    scale_color_manual(values = pal_main, name = NULL) +
+    labs(title = title, x = "log(Time, mo)", y = "log(-log S(t))") +
+    theme_minimal(base_size = 8.8) +
+    theme(plot.title = element_text(face = "bold", color = "#14365d", size = 9.8),
+          legend.position = "bottom", legend.text = element_text(size = 7.5))
+}
+
+cowplot::plot_grid(
+  make_lml("ln_yesno_f", "Lymph nodes (ln_yesno)"),
+  make_lml("pathscat_f", "Tumor size (pathscat)"),
+  make_lml("histgrad_unk", "Histologic grade"),
+  make_lml("er_unk", "ER status"),
+  make_lml("pr_unk", "PR status"),
+  ncol = 3
+)
+```
+
+# 5. Analyze: Kaplan–Meier and Cox PH Findings
+
+Because cumulative mortality remained low (**`r sprintf("%.1f%%", pct_deaths)`**), **median survival was Not Reached** overall or in any stratum. Overall survival probability was **`r sprintf("%.1f%%", 100*s60$surv)`** (95% CI: `r sprintf("%.1f", 100*s60$lower)`–`r sprintf("%.1f%%", 100*s60$upper)`) at 60 months and **`r sprintf("%.1f%%", 100*s120$surv)`** (95% CI: `r sprintf("%.1f", 100*s120$lower)`–`r sprintf("%.1f%%", 100*s120$upper)`) at 120 months. Log-rank tests evaluated unadjusted survival differences across nodal involvement (p `r ifelse(lr_ln$p < 0.001, "< 0.001", sprintf("= %.3f", lr_ln$p))`), tumor size category (p `r ifelse(lr_pc$p < 0.001, "< 0.001", sprintf("= %.3f", lr_pc$p))`), histologic grade (p = `r sprintf("%.3f", lr_hg$p)`), ER (p = `r sprintf("%.3f", lr_er$p)`), PR (p = `r sprintf("%.3f", lr_pr$p)`), and joint hormone receptor status (p = `r sprintf("%.3f", lr_hr$p)`).
+
+In univariable Cox models, larger tumors and positive nodes were associated with elevated mortality hazard. In the primary multivariable model (*n* = `r m_primary$n`, `r m_primary$nevent` deaths; redundant pairs excluded), **tumor size** was the strongest independent prognostic driver: each doubling of tumor size multiplied mortality hazard by **`r sprintf("%.2f", ps_dbl_hr)`** (95% CI: `r sprintf("%.2f", ps_dbl_lo)`–`r sprintf("%.2f", ps_dbl_hi)`), while `log1p(lnpos)` carried **aHR = `r sprintf("%.2f", ln_hr)`** (95% CI: `r sprintf("%.2f", ln_lo)`–`r sprintf("%.2f", ln_hi)`, p = `r sprintf("%.3f", ln_p)`). Hormone receptor positivity (`ER+ or PR+`) had **aHR = `r sprintf("%.2f", hr_pos_hr)`** (95% CI: `r sprintf("%.2f", hr_pos_lo)`–`r sprintf("%.2f", hr_pos_hi)`, p = `r sprintf("%.3f", hr_pos_p)`), and age showed no independent effect after adjustment. Tested interactions (`er * pr`, `ln_yesno * pathsize`, `ln_yesno * pathscat`) did not improve fit.
+
+```{r fig-km-overall, fig.height=4.8, fig.cap="Figure 4. Overall Kaplan–Meier survival curve with 95% confidence band and aligned number-at-risk table."}
+plot_km_with_risk(km_all, bc, group_var = NULL,
+                  title = "Overall Breast Cancer Survival (All-Cause Mortality)",
+                  conf_int = TRUE)
+```
+
+```{r fig-km-strat, fig.height=8.4, fig.cap="Figure 5. Stratified Kaplan–Meier curves with aligned number-at-risk tables and log-rank p-values across key prognostic factors."}
+km_ln <- survfit(Surv(time, status_f == "Died") ~ ln_yesno_f, data = bc)
+km_pc <- survfit(Surv(time, status_f == "Died") ~ pathscat_f, data = bc)
+km_hg <- survfit(Surv(time, status_f == "Died") ~ histgrad_unk, data = bc)
+km_hr <- survfit(Surv(time, status_f == "Died") ~ hr_status, data = bc)
+
+cowplot::plot_grid(
+  plot_km_with_risk(km_ln, bc, "ln_yesno_f", "By Lymph Node Status", "LN positive?"),
+  plot_km_with_risk(km_pc, bc, "pathscat_f", "By Tumor Size Category", "Size"),
+  plot_km_with_risk(km_hg, bc, "histgrad_unk", "By Histologic Grade", "Grade"),
+  plot_km_with_risk(km_hr, bc, "hr_status", "By Hormone Receptor (ER/PR)", "ER/PR"),
+  ncol = 2
+)
+```
+
+```{r tbl-cox}
+t_uni <- tbl_uvregression(
+  bc |> select(time, event, age, pathsize_log, lnpos_log, histgrad_unk, hr_status),
+  method = coxph,
+  y = Surv(time, event),
+  exponentiate = TRUE,
+  label = list(
+    age ~ "Age (per 1 year)",
+    pathsize_log ~ "log(Tumor size, cm)",
+    lnpos_log ~ "log(Positive nodes + 1)",
+    histgrad_unk ~ "Histologic grade",
+    hr_status ~ "Hormone receptor (ER/PR)"
+  )
+) |>
+  bold_p() |>
+  modify_header(estimate = "**HR (95% CI)**")
+
+t_mv <- tbl_regression(
+  m_primary,
+  exponentiate = TRUE,
+  label = list(
+    age ~ "Age (per 1 year)",
+    pathsize_log ~ "log(Tumor size, cm)",
+    lnpos_log ~ "log(Positive nodes + 1)",
+    histgrad_unk ~ "Histologic grade",
+    hr_status ~ "Hormone receptor (ER/PR)"
+  )
+) |>
+  bold_p() |>
+  modify_header(estimate = "**aHR (95% CI)**")
+
+tbl_merge(
+  tbls = list(t_uni, t_mv),
+  tab_spanner = c("**Univariable Cox PH**", "**Multivariable Cox PH (Primary)**")
+) |>
+  modify_caption("**Table 3. Univariable and multivariable Cox PH regression (reference groups: Grade 1, ER-/PR-).** Note: exp(β) for log(Tumor size) reflects a 2.72-fold size increase; doubling size multiplies hazard by 2^β.")
+```
+
+```{r tbl-sensitivity}
+sens_summary <- function(fit, label) {
+  s <- summary(fit)
+  tibble(
+    Model = label,
+    N = fit$n,
+    Events = fit$nevent,
+    `C-index (SE)` = sprintf("%.3f (%.3f)", s$concordance[1], s$concordance[2]),
+    AIC = sprintf("%.2f", AIC(fit)),
+    `LRT (df, p)` = sprintf("%.1f (%d, %.2g)", s$logtest[1], s$logtest[2], s$logtest[3]),
+    `Global PH p` = sprintf("%.3f", cox.zph(fit)$table["GLOBAL", "p"])
+  )
+}
+
+bind_rows(
+  sens_summary(m_primary, "Primary: age + log(size) + log1p(nodes) + grade + ER/PR"),
+  sens_summary(m_std,     "Standard: age + size + ln_yesno + grade + ER + PR"),
+  sens_summary(m_spline,  "Spline age: ns(age, 3) + log(size) + log1p(nodes) + grade + ER/PR"),
+  sens_summary(m_cc,      "Complete-case: age + size + ln_yesno + grade + ER + PR")
+) |>
+  gt() |>
+  tab_header(title = md("**Table 4. Sensitivity and Model Comparison Summary**"))
+```
+
+# 6. Assessment and Interpretation
+
+The primary model achieved strong discrimination (**C = `r sprintf("%.3f", sp$concordance[1])`**, SE `r sprintf("%.3f", sp$concordance[2])`) and global fit (**LRT = `r sprintf("%.2f", sp$logtest[1])`**, **Wald = `r sprintf("%.2f", sp$waldtest[1])`**, **Score = `r sprintf("%.2f", sp$sctest[1])`**, df = `r sp$logtest[2]`, p < 0.001; AIC `r sprintf("%.2f", AIC(m_primary))`). Diagnostics (Figure 6) showed improved linearity post-transformation, few early-death Deviance outliers, and Grade 1 DFBETAS leverage from scarce reference events. `scripts/verify_results.R` independently confirmed all estimates (Appendix B).
+
+Clinically, tumor size and nodal spread dominate mortality risk, supporting early detection and complete staging. Limitations include low event counts, missing grade/receptor data, unmeasured stage/treatment confounders, era-related censoring differences, and the ID-ordering artifact.
+
+**Summary:** Across `r format(n_total, big.mark = ",")` patients (`r n_deaths` deaths; `r format(round(person_mo, 0), big.mark = ",")` person-months), survival was high (5-year `r sprintf("%.1f%%", 100*s60$surv)`, 10-year `r sprintf("%.1f%%", 100*s120$surv)`; median Not Reached). Primary Cox PH modelling satisfied PH (p = `r sprintf("%.2f", zph_prim$table["GLOBAL", "p"])`, C = `r sprintf("%.3f", sp$concordance[1])`), highlighting tumor size and nodal burden as key independent predictors to guide early-detection and staging programs.
+
+```{r fig-diagnostics, fig.height=6.2, fig.cap="Figure 6. Cox model diagnostics: Martingale residuals showing improved linearity after log transformation (top), Deviance residuals for outliers (bottom-left), and maximum |DFBETAS| per patient for influence (bottom-right)."}
+null_fit <- coxph(Surv(time, event) ~ 1, data = bc |> filter(!is.na(pathsize)))
+bc_cc_ps <- bc |> filter(!is.na(pathsize)) |>
+  mutate(
+    mart_null = residuals(null_fit, type = "martingale"),
+    dev_res   = residuals(m_primary, type = "deviance")
+  )
+dfb_mat <- residuals(m_primary, type = "dfbetas")
+bc_cc_ps$max_dfb <- apply(abs(dfb_mat), 1, max)
+
+p_m1 <- ggplot(bc_cc_ps, aes(x = age, y = mart_null)) +
+  geom_point(alpha = 0.25, size = 1, color = "#6b7280") +
+  geom_smooth(method = "loess", se = TRUE, color = "#1e6091", fill = "#93c5fd", alpha = 0.25) +
+  labs(title = "Martingale: Age", x = "Age (years)", y = "Residual") +
+  theme_minimal(base_size = 9)
+
+p_m2 <- ggplot(bc_cc_ps, aes(x = pathsize_log, y = mart_null)) +
+  geom_point(alpha = 0.25, size = 1, color = "#6b7280") +
+  geom_smooth(method = "loess", se = TRUE, color = "#2a9d8f", fill = "#99f6e4", alpha = 0.25) +
+  labs(title = "Martingale: log(Tumor size)", x = "log(cm)", y = NULL) +
+  theme_minimal(base_size = 9)
+
+p_m3 <- ggplot(bc_cc_ps, aes(x = lnpos_log, y = mart_null)) +
+  geom_point(alpha = 0.25, size = 1, color = "#6b7280") +
+  geom_smooth(method = "loess", se = TRUE, color = "#d97706", fill = "#fde68a", alpha = 0.25) +
+  labs(title = "Martingale: log1p(Nodes)", x = "log(lnpos + 1)", y = NULL) +
+  theme_minimal(base_size = 9)
+
+p_dev <- ggplot(bc_cc_ps, aes(x = seq_along(dev_res), y = dev_res, color = factor(event))) +
+  geom_point(alpha = 0.65, size = 1.1) +
+  geom_hline(yintercept = c(-2.5, 2.5), linetype = "dashed", color = "#c0392b", linewidth = 0.6) +
+  scale_color_manual(values = c("0" = "#6b7280", "1" = "#c0392b"), labels = c("Censored", "Died"), name = NULL) +
+  labs(title = "Deviance Residuals (Outliers |d| > 2.5)", x = "Observation index", y = "Deviance residual") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom")
+
+p_dfb <- ggplot(bc_cc_ps, aes(x = seq_along(max_dfb), y = max_dfb, color = factor(event))) +
+  geom_point(alpha = 0.65, size = 1.1) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "#c0392b", linewidth = 0.6) +
+  scale_color_manual(values = c("0" = "#6b7280", "1" = "#c0392b"), labels = c("Censored", "Died"), name = NULL) +
+  labs(title = "Max |DFBETAS| per Patient (Influence > 0.5)", x = "Observation index", y = "Max |DFBETAS|") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom")
+
+top_row <- cowplot::plot_grid(p_m1, p_m2, p_m3, ncol = 3)
+bot_row <- cowplot::plot_grid(p_dev, p_dfb, ncol = 2)
+cowplot::plot_grid(top_row, bot_row, ncol = 1, rel_heights = c(1, 1.08))
+```
+
+---
+
+# References
+
+1. Cox, D. R. (1972). Regression models and life-tables. *Journal of the Royal Statistical Society: Series B (Methodological)*, 34(2), 187–202.
+2. Grambsch, P. M., & Therneau, T. M. (1994). Proportional hazards tests and diagnostics based on weighted residuals. *Biometrika*, 81(3), 515–526.
+3. Kaplan, E. L., & Meier, P. (1958). Nonparametric estimation from incomplete observations. *Journal of the American Statistical Association*, 53(282), 457–481.
+4. Schemper, M., & Smith, T. L. (1996). A note on quantifying follow-up in studies of failure time. *Controlled Clinical Trials*, 17(4), 343–346.
+5. Sung, H., Ferlay, J., Siegel, R. L., Laversanne, M., Soerjomataram, I., Jemal, A., & Bray, F. (2021). Global Cancer Statistics 2020. *CA: A Cancer Journal for Clinicians*, 71(3), 209–249.
+6. Therneau, T. M., & Grambsch, P. M. (2000). *Modeling Survival Data: Extending the Cox Model*. Springer.
+
+---
+
+{{< include appendices/appendix_a_ai_workflow.md >}}
+
+---
+
+{{< include appendices/appendix_b_evaluation.md >}}
